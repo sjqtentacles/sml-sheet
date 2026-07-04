@@ -45,6 +45,15 @@ struct
       val () = check "parse bad (no digits)" (A.parseAddr "ZZ" = NONE)
       val () = check "parse bad (no letters)" (A.parseAddr "12" = NONE)
       val () = check "parse bad (row 0)" (A.parseAddr "A0" = NONE)
+      (* A row number outside the fixed 32-bit `int` range must parse to
+         `NONE` on every compiler -- never raise `Overflow`.  MLton's 32-bit
+         `Int.fromString` raises past 2^31 while Poly/ML's 63-bit int silently
+         accepts it, so without a bounds check the two compilers disagree.
+         `parseAddr` is already declared total (returns `addr option`). *)
+      val () = check "parse bad (12-digit row)" (A.parseAddr "A999999999999" = NONE)
+      val () = check "parse bad (row 2147483648)" (A.parseAddr "A2147483648" = NONE)
+      val () = check "parse ok (max in-range row)"
+                 (A.parseAddr "A2147483647" = SOME { col = 0, row = 2147483646 })
 
       val () = section "Addr: ranges"
       val () = check "parse range A1:B3"

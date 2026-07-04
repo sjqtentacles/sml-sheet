@@ -31,7 +31,9 @@ sig
     val colToLetters : int -> string          (* 0 -> "A", 26 -> "AA"  *)
     val lettersToCol : string -> int          (* "A" -> 0, "AA" -> 26  *)
 
-    val parseAddr  : string -> addr option     (* "A1" -> {col=0,row=0} *)
+    (* "A1" -> SOME {col=0,row=0}; NONE if malformed or the row is outside
+       the fixed 32-bit `int` range (total on both MLton and Poly/ML). *)
+    val parseAddr  : string -> addr option
     val formatAddr : addr -> string            (* {col=0,row=0} -> "A1" *)
 
     val parseRange  : string -> range option   (* "A1:B3" *)

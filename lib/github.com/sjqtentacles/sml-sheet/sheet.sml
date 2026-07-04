@@ -88,10 +88,17 @@ struct
         if null letters orelse null digits then NONE
         else if not (List.all Char.isDigit digits) then NONE
         else
-          case Int.fromString (String.implode digits) of
-              SOME r => if r >= 1
-                        then SOME { col = lettersToCol (String.implode letters), row = r - 1 }
-                        else NONE
+          (* Parse via `IntInf` and bounds-check into the fixed 32-bit range.
+             `Int.fromString` raises `Overflow` past 2^31 on MLton (32-bit int)
+             but not on Poly/ML (63-bit int); routing through `IntInf` and
+             rejecting out-of-range rows keeps `parseAddr` total and identical
+             on both compilers. *)
+          case IntInf.fromString (String.implode digits) of
+              SOME r =>
+                if r >= 1 andalso r <= 2147483647
+                then SOME { col = lettersToCol (String.implode letters),
+                            row = IntInf.toInt r - 1 }
+                else NONE
             | NONE => NONE
       end handle _ => NONE
 
