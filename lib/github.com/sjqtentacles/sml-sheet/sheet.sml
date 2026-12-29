@@ -8,11 +8,7 @@
 structure Sheet :> SHEET =
 struct
 
-  (* ----- real formatting (forced decimal, '-' not '~') ----- *)
-  fun fmtReal n r =
-    let val s = Real.fmt (StringCvt.FIX (SOME n)) r
-    in if String.isPrefix "~" s then "-" ^ String.extract (s, 1, NONE) else s end
-
+  (* ----- real formatting ('-' not '~') ----- *)
   fun largeStr (i : LargeInt.int) =
     let val s = LargeInt.toString i
     in if String.isPrefix "~" s then "-" ^ String.extract (s, 1, NONE) else s end
@@ -30,12 +26,26 @@ struct
         val rev = List.rev (String.explode s)
       in String.implode (List.rev (dropTrailing rev)) end
 
-  (* render a real in "general" format: integral -> no decimals. *)
+  (* render a real in "general" format: integral -> no decimals, otherwise 15
+     significant digits, with an exponent below 1e-9 and from 1e15 up. *)
   fun showNum r =
     if not (Real.isFinite r) then "#NUM!"
     else if Real.== (r, Real.realRound r) andalso Real.abs r < 1e15 then
       largeStr (Real.toLargeInt IEEEReal.TO_NEAREST r)
-    else trimZeros (fmtReal 10 r)
+    else
+      let
+        (* "d.dddddddddddddde~nn" (in upper case) *)
+        val s = Real.fmt (StringCvt.SCI (SOME 14)) (Real.abs r)
+        val (mant, ex) = Substring.splitl (fn c => c <> #"E") (Substring.full s)
+        val ds = String.implode (List.filter Char.isDigit (Substring.explode mant))
+        val e = Option.getOpt (Int.fromString (Substring.string (Substring.triml 1 ex)), 0)
+        fun point k = String.substring (ds, 0, k) ^ "." ^ String.extract (ds, k, NONE)
+        val body =
+          if e < ~9 orelse e >= 15 then
+            trimZeros (point 1) ^ "E" ^ (if e < 0 then "-" else "") ^ Int.toString (Int.abs e)
+          else if e >= 0 then trimZeros (point (e + 1))
+          else trimZeros ("0." ^ CharVector.tabulate (~e - 1, fn _ => #"0") ^ ds)
+      in if r < 0.0 then "-" ^ body else body end
 
   (* ============================================================ *)
   (*  Addressing                                                  *)
@@ -66,9 +76,12 @@ struct
       let
         val cs = String.explode s
         val () = if null cs orelse not (List.all isUpper cs) then raise Subscript else ()
-        fun go ([], acc) = acc
-          | go (ch :: rest, acc) =
-              go (rest, acc * 26 + (Char.ord ch - Char.ord #"A" + 1))
+        (* accumulate in `IntInf` and keep to the 32-bit range, like the row in
+           `parseAddr`, so that both compilers reject the same columns *)
+        fun go ([], acc) = IntInf.toInt acc
+          | go (ch :: rest, acc : IntInf.int) =
+              let val acc' = acc * 26 + IntInf.fromInt (Char.ord ch - Char.ord #"A" + 1)
+              in if acc' > 2147483647 then raise Subscript else go (rest, acc') end
       in go (cs, 0) - 1 end
 
     (* split "AB12" into its leading letters and trailing digits *)
@@ -100,7 +113,7 @@ struct
                             row = IntInf.toInt r - 1 }
                 else NONE
             | NONE => NONE
-      end handle _ => NONE
+      end handle Subscript => NONE      (* column out of range *)
 
     fun formatAddr ({ col, row } : addr) =
       colToLetters col ^ Int.toString (row + 1)
@@ -203,14 +216,41 @@ struct
         | lexStr (#"\"" :: cs) buf acc = go cs (TSTR (String.implode (List.rev buf)) :: acc)
         | lexStr (c :: cs) buf acc = lexStr cs (c :: buf) acc
       and lexNum cs acc =
+            (* digits [. digits] [E [+-] digits]; either side of the dot may be
+               empty, but not both (the caller has checked) *)
             let
               fun grab (c :: rest, buf) =
-                    if Char.isDigit c orelse c = #"." then grab (rest, c :: buf)
-                    else (List.rev buf, c :: rest)
-                | grab ([], buf) = (List.rev buf, [])
-              val (digs, rest) = grab (cs, [])
-              val str = String.implode digs
-            in case Real.fromString str of
+                    if Char.isDigit c then grab (rest, c :: buf)
+                    else (String.implode (List.rev buf), c :: rest)
+                | grab ([], buf) = (String.implode (List.rev buf), [])
+              fun orZero s = if s = "" then "0" else s
+              val (whole, rest) = grab (cs, [])
+              val (frac, rest) =
+                case rest of #"." :: r => grab (r, []) | _ => ("", rest)
+              val () = case rest of #"." :: _ => raise LexError | _ => ()
+              fun exponent (sign, r) =
+                let
+                  val (ds, r') = grab (r, [])
+                  val ds = Substring.string
+                             (Substring.dropl (fn c => c = #"0") (Substring.full ds))
+                in
+                  (* beyond +-999 every double is infinity or zero already *)
+                  ("E" ^ sign ^ (if String.size ds > 3 then "999" else orZero ds), r')
+                end
+              val (expo, rest) =
+                case rest of
+                    e :: r =>
+                      if e <> #"E" andalso e <> #"e" then ("", rest)
+                      else
+                        (case r of
+                             #"+" :: r' => if hasDigit r' then exponent ("", r') else ("", rest)
+                           | #"-" :: r' => if hasDigit r' then exponent ("~", r') else ("", rest)
+                           | _ => if hasDigit r then exponent ("", r) else ("", rest))
+                  | [] => ("", rest)
+              val num =
+                Real.fromString (orZero whole ^ "." ^ orZero frac ^ expo)
+                handle Overflow => SOME Real.posInf
+            in case num of
                    SOME r => go rest (TNUM r :: acc)
                  | NONE => raise LexError
             end
@@ -379,7 +419,20 @@ struct
   (* ============================================================ *)
   (*  Evaluation                                                  *)
   (* ============================================================ *)
-  val eps = 1E~9
+  (* equal to 15 significant digits, the precision `showValue` prints *)
+  fun sameNum (x, y) =
+    Real.== (x, y)
+    orelse Real.abs (x - y) <= 1E~15 * Real.max (Real.abs x, Real.abs y)
+
+  fun isZero r = Real.== (r, 0.0)
+
+  (* a numeric result; infinities and NaN are errors, not numbers *)
+  fun mkNum r = if Real.isFinite r then Num r else Error "#NUM!"
+
+  (* nearest integer to a non-negative real, ties up *)
+  fun roundHalfUp r =
+    let val t = Real.realTrunc r
+    in if r - t >= 0.5 then t + 1.0 else t end
 
   (* coerce a value to a number for arithmetic; NONE means "not numeric" *)
   fun asNum v =
@@ -393,7 +446,7 @@ struct
   fun asBool v =
     case v of
         Bool b => SOME b
-      | Num r => SOME (Real.abs r > eps)
+      | Num r => SOME (not (isZero r))
       | Empty => SOME false
       | _ => NONE
 
@@ -405,14 +458,18 @@ struct
   (* result of collecting the numeric values from an argument list *)
   datatype numresult = NErr of value | NOk of real list
 
-  fun eval env e =
+  (* `rangeOf` gives the values in a range in row-major order; it may leave out
+     empty cells, which every function that takes a range ignores *)
+  fun evalWith (env, rangeOf) e =
     let
+      fun checked (Num r) = mkNum r
+        | checked v = v
       fun ev e =
         case e of
-            ENum r => Num r
+            ENum r => mkNum r
           | EStr s => Str s
           | EBool b => Bool b
-          | ERef a => env a
+          | ERef a => checked (env a)
           | ERange _ => Error "#VALUE!"      (* a bare range is not a scalar *)
           | EUnary (oper, x) => evUnary oper (ev x)
           | EBinary (oper, a, b) => evBinary oper (ev a) (ev b)
@@ -441,11 +498,11 @@ struct
             (case (asNum a, asNum b) of
                  (SOME x, SOME y) =>
                    (case oper of
-                        "+" => Num (x + y)
-                      | "-" => Num (x - y)
-                      | "*" => Num (x * y)
-                      | "/" => if Real.abs y <= eps then Error "#DIV/0!" else Num (x / y)
-                      | "^" => Num (Math.pow (x, y))
+                        "+" => mkNum (x + y)
+                      | "-" => mkNum (x - y)
+                      | "*" => mkNum (x * y)
+                      | "/" => if isZero y then Error "#DIV/0!" else mkNum (x / y)
+                      | "^" => mkNum (Math.pow (x, y))
                       | _ => Error "#VALUE!")
                | _ => Error "#VALUE!")
 
@@ -460,12 +517,20 @@ struct
                                   | "<>" => c <> EQUAL
                                   | _ => false)
             in
+              (* an empty cell compares with text as ""; other text
+                 sorts after numbers and before booleans *)
               case (a, b) of
                   (Str s1, Str s2) => rel (String.compare (s1, s2))
+                | (Str s1, Empty) => rel (String.compare (s1, ""))
+                | (Empty, Str s2) => rel (String.compare ("", s2))
+                | (Str _, Num _) => rel GREATER
+                | (Num _, Str _) => rel LESS
+                | (Str _, Bool _) => rel LESS
+                | (Bool _, Str _) => rel GREATER
                 | _ =>
                     (case (asNum a, asNum b) of
                          (SOME x, SOME y) =>
-                           let val c = if Real.abs (x - y) <= eps then EQUAL
+                           let val c = if sameNum (x, y) then EQUAL
                                        else if x < y then LESS else GREATER
                            in rel c end
                        | _ => Error "#VALUE!")
@@ -474,7 +539,7 @@ struct
       (* flatten an argument into a list of values (ranges expand) *)
       and argValues e =
             case e of
-                ERange r => List.map env (Addr.cellsInRange r)
+                ERange r => List.map checked (rangeOf r)
               | _ => [ev e]
 
       and gather args = List.concat (List.map argValues args)
@@ -490,7 +555,7 @@ struct
 
       and evCall name args =
             case name of
-                "SUM" => aggregate (fn rs => Num (List.foldl op+ 0.0 rs)) args
+                "SUM" => aggregate (fn rs => mkNum (List.foldl op+ 0.0 rs)) args
               | "AVERAGE" => average args
               | "AVG" => average args
               | "MIN" => aggregate (fn rs => case rs of [] => Num 0.0
@@ -506,7 +571,12 @@ struct
               | "AND" => boolAgg (List.all (fn b => b)) args
               | "OR" => boolAgg (List.exists (fn b => b)) args
               | "NOT" => notFn args
-              | "CONCAT" => Str (String.concat (List.map showValue (gather args)))
+              | "CONCAT" =>
+                  let val vs = gather args
+                  in case firstError vs of
+                         SOME err => err
+                       | NONE => Str (String.concat (List.map showValue vs))
+                  end
               | _ => Error "#NAME?"
 
       and aggregate f args =
@@ -516,7 +586,7 @@ struct
             (case numbersOf args of
                  NErr err => err
                | NOk [] => Error "#DIV/0!"
-               | NOk rs => Num (List.foldl op+ 0.0 rs / Real.fromInt (List.length rs)))
+               | NOk rs => mkNum (List.foldl op+ 0.0 rs / Real.fromInt (List.length rs)))
 
       and count args =
             (case numbersOf args of NErr err => err | NOk rs => Num (Real.fromInt (List.length rs)))
@@ -540,11 +610,21 @@ struct
                             (case (asNum va, asNum vb) of
                                  (SOME x, SOME n) =>
                                    let
-                                     val k = Real.fromInt (Real.round n)
-                                     val f = Math.pow (10.0, k)
-                                     val scaled = x * f
-                                     val rounded = Real.realRound scaled
-                                   in Num (rounded / f) end
+                                     (* k stays a real: it may be far outside
+                                        the range of int *)
+                                     val k = Real.realRound n
+                                     val f = Math.pow (10.0, Real.abs k)
+                                     val a = Real.abs x
+                                     val scaled = if k < 0.0 then a / f else a * f
+                                     val r = roundHalfUp scaled
+                                     val y =
+                                       if isZero x then 0.0
+                                       (* 2^52: no fractional digits left *)
+                                       else if k >= 0.0 andalso scaled >= 4503599627370496.0
+                                       then a
+                                       else if isZero r then 0.0
+                                       else if k < 0.0 then r * f else r / f
+                                   in mkNum (if x < 0.0 then ~ y else y) end
                                | _ => Error "#VALUE!")
                    end
                | _ => Error "#VALUE!")
@@ -559,8 +639,8 @@ struct
                         | _ =>
                             (case (asNum va, asNum vb) of
                                  (SOME x, SOME y) =>
-                                   if Real.abs y <= eps then Error "#DIV/0!"
-                                   else Num (x - y * Real.realFloor (x / y))
+                                   if isZero y then Error "#DIV/0!"
+                                   else mkNum (x - y * Real.realFloor (x / y))
                                | _ => Error "#VALUE!")
                    end
                | _ => Error "#VALUE!")
@@ -607,6 +687,8 @@ struct
                | _ => Error "#VALUE!")
     in ev e end
 
+  fun eval env = evalWith (env, fn r => List.map env (Addr.cellsInRange r))
+
   (* ============================================================ *)
   (*  Engine                                                      *)
   (* ============================================================ *)
@@ -647,18 +729,23 @@ struct
         SOME (_, v) => v
       | NONE => Empty
 
-  (* references a formula makes (dedup), as keys *)
+  (* references a formula makes, as ranges (one cell for a plain reference).
+     Ranges are not expanded: they may cover billions of empty cells. *)
   fun refsOf e =
     let
       fun go (e, acc) =
         case e of
-            ERef a => keyOf a :: acc
-          | ERange r => List.map keyOf (Addr.cellsInRange r) @ acc
+            ERef a => { lo = a, hi = a } :: acc
+          | ERange r => r :: acc
           | EUnary (_, x) => go (x, acc)
           | EBinary (_, a, b) => go (a, go (b, acc))
           | ECall (_, args) => List.foldl go acc args
           | _ => acc
     in go (e, []) end
+
+  fun inRange ({ lo, hi } : Addr.range) ((c, r) : key) =
+    c >= Int.min (#col lo, #col hi) andalso c <= Int.max (#col lo, #col hi)
+    andalso r >= Int.min (#row lo, #row hi) andalso r <= Int.max (#row lo, #row hi)
 
   (* topological recalculation with cycle detection.
      Returns the new cache. *)
@@ -669,12 +756,14 @@ struct
       val formulaKeys =
         List.mapPartial
           (fn (k, RFormula _) => SOME k | _ => NONE) cells
-      fun isFormula k = List.exists (fn k' => k' = k) formulaKeys
 
       val deps =   (* key -> formula-cell deps *)
         List.mapPartial
           (fn (k, RFormula (_, e)) =>
-                 SOME (k, List.filter isFormula (refsOf e))
+                 let val rs = refsOf e
+                 in SOME (k, List.filter (fn k' => List.exists (fn r => inRange r k') rs)
+                                         formulaKeys)
+                 end
             | _ => NONE)
           cells
 
@@ -728,7 +817,13 @@ struct
           (fn (k, cache) =>
              case List.find (fn (k', _) => k' = k) cells of
                  SOME (_, RFormula (_, e)) =>
-                   let val v = eval (fn a => cacheGet cache (keyOf a)) e
+                   let
+                     (* `cells` is sorted by row, then column *)
+                     fun rangeOf r =
+                       List.mapPartial
+                         (fn (k', _) => if inRange r k' then SOME (cacheGet cache k') else NONE)
+                         cells
+                     val v = evalWith (fn a => cacheGet cache (keyOf a), rangeOf) e
                    in (k, v) :: cache end
                | _ => cache)
           withCycles

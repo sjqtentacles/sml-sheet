@@ -4,8 +4,8 @@
 
    Everything is dependency-free and deterministic: no FFI, threads, clock,
    or randomness. The same inputs always produce the same outputs under both
-   MLton and Poly/ML. Numbers are IEEE doubles printed via a forced-decimal
-   formatter, so rendered output is byte-identical across compilers.
+   MLton and Poly/ML. Numbers are IEEE doubles printed to 15 significant
+   digits, so rendered output is byte-identical across compilers.
 
    The library has four layers:
 
@@ -29,10 +29,11 @@ sig
     type range = { lo : addr, hi : addr }    (* inclusive corners *)
 
     val colToLetters : int -> string          (* 0 -> "A", 26 -> "AA"  *)
-    val lettersToCol : string -> int          (* "A" -> 0, "AA" -> 26  *)
+    val lettersToCol : string -> int          (* "A" -> 0, "AA" -> 26; Subscript
+                                                 if malformed or out of range *)
 
-    (* "A1" -> SOME {col=0,row=0}; NONE if malformed or the row is outside
-       the fixed 32-bit `int` range (total on both MLton and Poly/ML). *)
+    (* "A1" -> SOME {col=0,row=0}; NONE if malformed or the row or column is
+       outside the fixed 32-bit `int` range (total on both MLton and Poly/ML). *)
     val parseAddr  : string -> addr option
     val formatAddr : addr -> string            (* {col=0,row=0} -> "A1" *)
 
@@ -52,7 +53,8 @@ sig
     | Error of string          (* e.g. "#DIV/0!", "#REF!", "#CYCLE!" *)
 
   (* general-format rendering: integral reals show without a decimal point,
-     booleans as TRUE/FALSE, Empty as "", errors verbatim. *)
+     others to 15 significant digits, with an exponent ("4E-12") for magnitudes
+     below 1e-9 or from 1e15 up; non-finite reals show as "#NUM!". Booleans as TRUE/FALSE, Empty as "", errors verbatim. *)
   val showValue : value -> string
 
   (* ---- formula AST ---- *)
