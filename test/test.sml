@@ -124,6 +124,72 @@ struct
       val () = check "syntax error" (not (Option.isSome (S.parse "=1+")))
       val () = check "syntax error 2" (not (Option.isSome (S.parse "=(1+2")))
 
+      (* `evx` also turns an escaping exception into a string *)
+      fun evx s = ev s handle e => "EXN " ^ exnName e
+      fun table name = List.app (fn (f, want) => checkString (name ^ f) (want, evx f))
+
+      val () = section "eval: ROUND digit counts and ties"
+      val () = table ""
+        [ ("=ROUND(2.5,0)", "3"), ("=ROUND(3.5,0)", "4"), ("=ROUND(-2.5,0)", "-3")
+        , ("=ROUND(2.4,0)", "2"), ("=ROUND(0.125,2)", "0.13"), ("=ROUND(-0.2,0)", "0")
+        , ("=ROUND(150,-2)", "200"), ("=ROUND(149,-2)", "100"), ("=ROUND(1,3000000000)", "1")
+        , ("=ROUND(1.5,10^300)", "1.5"), ("=ROUND(1.5,-(10^300))", "0")
+        , ("=ROUND(0,400)", "0"), ("=ROUND(1,10^400)", "#NUM!") ]
+
+      val () = section "eval: infinite and NaN results are #NUM!"
+      val () = table ""
+        [ ("=1/(10^400)", "#NUM!"), ("=10^400>1", "#NUM!"), ("=(-8)^0.5", "#NUM!")
+        , ("=10^300*10^300", "#NUM!"), ("=SUM(10^308,10^308)", "#NUM!"), ("=1E999", "#NUM!") ]
+      val inf = S.setFormula (S.setFormula S.empty "A1" "=10^400") "B1" "=IF(A1>1,\"big\",\"small\")"
+      val () = checkString "#NUM! propagates to dependents" ("#NUM!", S.getStr inf "B1")
+      val inf = S.setFormula (S.setNumber S.empty "A1" Real.posInf) "B1" "=1/A1"
+      val () = checkString "infinite setNumber read by a formula" ("#NUM!", S.getStr inf "B1")
+      val inf = S.setFormula inf "B2" "=MIN(A1:A2)"
+      val () = checkString "infinite setNumber read by a range" ("#NUM!", S.getStr inf "B2")
+
+      val () = section "eval: small magnitudes are not zero"
+      val () = table ""
+        [ ("=1/0.0000000001", "10000000000"), ("=MOD(0.0000000003,0.0000000002)", "1E-10")
+        , ("=0.0000000001=0.0000000002", "FALSE"), ("=0.0000000001<0.0000000002", "TRUE")
+        , ("=IF(0.0000000001,\"t\",\"f\")", "t"), ("=IF(0,\"t\",\"f\")", "f")
+        , ("=0.1+0.2=0.3", "TRUE"), ("=0.1+0.2>0.3", "FALSE"), ("=1000000000=1000000000.01", "FALSE")
+        , ("=MOD(5,0)", "#DIV/0!"), ("=0=-0", "TRUE") ]
+
+      val () = section "eval: comparing text with other types"
+      val () = table ""
+        [ ("=A1=\"\"", "TRUE"), ("=\"\"=A1", "TRUE"), ("=IF(A1=\"\",\"blank\",\"set\")", "blank")
+        , ("=A1<\"a\"", "TRUE"), ("=\"a\">A1", "TRUE"), ("=\"a\"=1", "FALSE"), ("=\"a\"<>1", "TRUE")
+        , ("=\"1\">1", "TRUE"), ("=1<\"1\"", "TRUE"), ("=\"z\"<FALSE", "TRUE"), ("=TRUE>\"z\"", "TRUE")
+        , ("=\"a\"=1/0", "#DIV/0!") ]
+
+      val () = section "parse: number literals"
+      val () = table ""
+        [ ("=1.2.3", "#SYNTAX!"), ("=1..2", "#SYNTAX!"), ("=.5", "0.5"), ("=1.", "1")
+        , ("=1E3", "1000"), ("=1e+3", "1000"), ("=2.5E-1", "0.25"), ("=1E3+1", "1001")
+        , ("=1E", "#SYNTAX!"), ("=1E+", "#SYNTAX!"), ("=1E-99999999999", "0")
+        , ("=1E00000002", "100") ]
+
+      val () = section "eval: CONCAT propagates errors"
+      val () = table "" [ ("=CONCAT(\"a\",1/0)", "#DIV/0!"), ("=CONCAT(\"a\",1)", "a1") ]
+
+      val () = section "Addr: column outside the 32-bit range"
+      val () = check "largest column"
+                 (A.parseAddr "FXSHRXW1" = SOME { col = 2147483646, row = 0 })
+      val () = check "one past the largest column" (A.parseAddr "FXSHRXX1" = NONE)
+      val () = check "ZZZZZZZ1" (A.parseAddr "ZZZZZZZ1" = NONE)
+      val () = check "lettersToCol raises Subscript"
+                 ((ignore (A.lettersToCol "ZZZZZZZ"); false)
+                  handle Subscript => true | _ => false)
+      val () = checkString "formula using it" ("#ERROR!", S.getStr (S.setFormula S.empty "A1" "=ZZZZZZZ1+1") "A1")
+
+      val () = section "showValue: general format"
+      val () = List.app (fn (r, want) => checkString want (want, S.showValue (S.Num r)))
+        [ (4E~12, "4E-12"), (~4E~12, "-4E-12"), (1.5E~10, "1.5E-10"), (1E~9, "0.000000001")
+        , (1.0 / 3.0, "0.333333333333333"), (0.1 + 0.2, "0.3"), (~2.5, "-2.5")
+        , (123456.789, "123456.789"), (999999999999999.0, "999999999999999")
+        , (1E15, "1E15"), (~1E300, "-1E300"), (1.25E20, "1.25E20")
+        , (1.0 - 1E~16, "1"), (Real.posInf, "#NUM!") ]
+
       (* -------------------- range-based functions on a sheet -------------- *)
       val () = section "engine: SUM/AVERAGE over a range"
       val sh0 = S.setNumber (S.setNumber (S.setNumber S.empty "A1" 1.0) "A2" 2.0) "A3" 3.0
@@ -137,6 +203,16 @@ struct
       val () = checkString "MIN(A1:A3)" ("1", S.getStr sh0 "A6")
       val () = checkString "MAX(A1:A3)" ("3", S.getStr sh0 "A7")
       val () = checkString "COUNT(A1:A3)" ("3", S.getStr sh0 "A8")
+
+      (* every cell of this range used to be allocated on each recalculation *)
+      val () = section "engine: huge ranges cost only their populated cells"
+      val hr = S.setFormula (S.setNumber (S.setString S.empty "A2" "x") "A1" 2.0) "A3" "=A1+1"
+      val hr = S.setFormula hr "C1" "=SUM(A1:B2147483647)"
+      val hr = S.setFormula hr "C2" "=CONCAT(B2147483647:A1)"
+      val () = checkString "SUM" ("5", S.getStr hr "C1")
+      val () = checkString "CONCAT keeps row-major order, reversed corners" ("2x3", S.getStr hr "C2")
+      val () = checkString "a range over its own cell is a cycle"
+                 ("#CYCLE!", S.getStr (S.setFormula hr "B9" "=SUM(A1:B2147483647)") "B9")
 
       (* -------------------- recalc chain & propagation -------------------- *)
       val () = section "engine: recalc chain propagation"

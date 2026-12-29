@@ -9,14 +9,14 @@ detection.
 
 No dependencies, no FFI, no threads, no clock, no randomness: the same inputs
 always produce the same outputs under **MLton** and **Poly/ML**. Numbers are
-IEEE doubles printed via a forced-decimal formatter, so rendered output is
-byte-identical across compilers. The formula parser is hand-written (no
+IEEE doubles printed to 15 significant digits (with an exponent below 1e-9 and
+from 1e15 up), so rendered output is byte-identical across compilers. The formula parser is hand-written (no
 parser-combinator/parsec dependency) and the topological recalc uses a
 dependency-free Kahn-style ordering.
 
 - **`Sheet.Addr`** — A1 addressing: bijective base-26 column letters
   (`0↔A`, `26↔AA`, `701↔ZZ`, `702↔AAA`), address/range parse + format, range
-  enumeration in row-major order. A row number outside the fixed 32-bit `int`
+  enumeration in row-major order. A row or column number outside the fixed 32-bit `int`
   range parses to `NONE` (never raising `Overflow`), so `parseAddr` behaves
   identically under MLton (32-bit `int`) and Poly/ML (63-bit `int`).
 - **`Sheet.value`** — the value a cell holds: `Num`, `Str`, `Bool`, `Empty`, or
@@ -44,6 +44,11 @@ first:
 
 `^` is **right-associative**, so `2^3^2 = 2^(3^2) = 512`. Unary minus binds
 looser than `^`, so `-2^2 = -(2^2) = -4`.
+
+Number literals take an optional exponent (`1.5E-3`). Comparisons treat numbers
+that agree to 15 significant digits as equal, an empty cell as `""` next to
+text, and text sorts after numbers and before booleans. A result that is infinite or
+not a number is `#NUM!`. `ROUND` rounds halves away from zero.
 
 Functions: `SUM`, `AVERAGE`/`AVG`, `MIN`, `MAX`, `COUNT`, `IF`, `ABS`, `ROUND`,
 `AND`, `OR`, `NOT`, `SQRT`, `MOD`, `CONCAT`. Aggregations (`SUM`, `AVERAGE`,
@@ -173,14 +178,14 @@ examples/
   demo.sml     budget-sheet walkthrough
 test/
   harness.sml  shared assertion harness
-  test.sml     addressing, precedence, functions, recalc, cycles (94 checks)
+  test.sml     addressing, precedence, functions, recalc, cycles (175 checks)
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-94 deterministic checks: bijective column/letter round trips over `0..1000`,
+175 deterministic checks: bijective column/letter round trips over `0..1000`,
 address/range parse + format (including out-of-range rows that parse to `NONE`
 rather than raising `Overflow`), operator precedence (`1+2*3=7`, `2^3^2=512`,
 `-2^2=-4`), comparisons and string concat, every built-in function, range
