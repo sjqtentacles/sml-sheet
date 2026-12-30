@@ -261,6 +261,10 @@ struct
       val d = S.setFormula d "B2" "=A1+B1"
       val () = checkString "dump A1:B2"
                  ("  | A | B\n1 | 1 | 2\n2 | x | 3\n", S.dump d "A1:B2")
+      (* Poly/ML 5.9.2 reads these decimals as half their value. *)
+      fun value f = S.getStr (S.setFormula S.empty "A1" f) "A1"
+      val () = checkString "2^63 in a formula" ("9.22337203685478E18", value "=9223372036854775808")
+      val () = checkString "2^-52 in a formula" ("2.22044604925031E-16", value "=2.220446049250313E-16")
     in
       Harness.run ()
     end
